@@ -2545,16 +2545,10 @@ const KINDS = {
   s: { label: "Источник", hint: "Что это за документ и что он доказывает?", code: "И" },
 };
 const KIND_ORDER = ["q", "a", "d", "p", "t", "s"];
-// Подготовка на 6 дней: 5 дней новых тем, шестой — повторение.
-// По умолчанию учим только вопросы и планы ответа, остальное по желанию
 const CORE_KINDS = ["q", "a"];
-const NEW_PER_DAY = 35;
 const DAYS = [
-  { from: 1, to: 6, title: "Империя, революции и Гражданская война" },
-  { from: 7, to: 11, title: "СССР в 1920–1930-е и начало Великой Отечественной войны" },
-  { from: 12, to: 16, title: "Перелом и победа в войне, послевоенный СССР, оттепель" },
-  { from: 17, to: 21, title: "Брежнев, наука, культура и спорт СССР, перестройка" },
-  { from: 22, to: 26, title: "Распад СССР и новая Россия" },
+  { from: 1, to: 13, title: "От реформ Столыпина до Победы и Нюрнбергского процесса" },
+  { from: 14, to: 26, title: "От послевоенного восстановления до России 2000–2022 годов" },
 ];
 
 // Карточки собираются из данных тем
@@ -2576,6 +2570,7 @@ for (const T of TOPICS) {
 }
 const CARD = Object.fromEntries(CARDS.map(c => [c.id, c]));
 const CORE_COUNT = CARDS.filter(c => CORE_KINDS.includes(c.kind)).length;
+const NEW_PER_DAY = Math.max(...DAYS.map(d => CARDS.filter(c => c.n >= d.from && c.n <= d.to && CORE_KINDS.includes(c.kind)).length));
 const TOPIC = Object.fromEntries(TOPICS.map(t => [t.n, t]));
 const pad = n => String(n).padStart(2, "0");
 
@@ -2633,21 +2628,39 @@ function intervalLabel(prev, g, now) {
 const LS_KEY = "hist-exam-srs-v1";
 const blank = () => ({
   v: 1, cards: {}, day: "", newToday: 0, extraToday: 0,
-  settings: { v: 3, newPerDay: NEW_PER_DAY, deck: "all", kinds: CORE_KINDS.slice() }, settingsAt: 0,
+  settings: { v: 4, planStart: null, reviewFrom: 0, newPerDay: NEW_PER_DAY, deck: "plan", kinds: CORE_KINDS.slice() }, settingsAt: 0,
 });
 let S = blank();
 try {
   const raw = localStorage.getItem(LS_KEY);
   if (raw) S = Object.assign(blank(), JSON.parse(raw));
 } catch (e) { /* хранилище недоступно — работаем в памяти */ }
-// Настройки первой версии были рассчитаны на все 764 карточки — заменяем их новыми.
-// Вторая версия — план на 3 дня по 50 новых: меняем лимит, если его не правили вручную.
-if (!S.settings || ![2, 3].includes(S.settings.v)) { S.settings = blank().settings; S.settingsAt = Date.now(); }
-else if (S.settings.v === 2) {
-  if (S.settings.newPerDay === 50) S.settings.newPerDay = NEW_PER_DAY;
-  S.settings.v = 3; S.settingsAt = Date.now();
+function migrateSettings(old) {
+  const defaults = blank().settings;
+  if (!old || ![2, 3, 4].includes(old.v)) return defaults;
+  const settings = { ...defaults, ...old };
+  if (old.v < 4) {
+    if (old.newPerDay === (old.v === 2 ? 50 : 35)) settings.newPerDay = NEW_PER_DAY;
+    if (old.deck === "all") settings.deck = "plan";
+    settings.v = 4;
+  }
+  return settings;
 }
-S.settings = Object.assign(blank().settings, S.settings);
+S.settings = migrateSettings(S.settings);
+
+function calendarDay(now) {
+  return Date.parse(studyDayKey(now)) / DAY;
+}
+function planDay(now) {
+  if (S.settings.planStart === null) return 0;
+  return Math.min(DAYS.length, Math.max(0, calendarDay(now) - S.settings.planStart));
+}
+function selectPlanDay(i, now) {
+  if (i !== planDay(now)) S.settings.reviewFrom = i === DAYS.length ? now : 0;
+  S.settings.planStart = calendarDay(now) - i;
+  S.settings.deck = "plan";
+  S.settingsAt = now;
+}
 
 function rollDay() {
   const k = studyDayKey(Date.now());
@@ -2690,10 +2703,10 @@ function merge(remote) {
     S.newToday = Math.max(S.newToday, remote.newToday || 0);
     S.extraToday = Math.max(S.extraToday, remote.extraToday || 0);
   }
-  const rs = remote.settings && remote.settings.v === 3 ? remote : { settingsAt: 0 };
-  if ((rs.settingsAt || 0) > (S.settingsAt || 0)) {
-    S.settings = Object.assign(blank().settings, rs.settings); S.settingsAt = rs.settingsAt; changed = true;
-  } else if ((S.settingsAt || 0) > (rs.settingsAt || 0)) needPush = true;
+  if (remote.settings && (remote.settingsAt || 0) > (S.settingsAt || 0)) {
+    S.settings = migrateSettings(remote.settings); S.settingsAt = remote.settingsAt; changed = true;
+  } else if ((S.settingsAt || 0) > (remote.settingsAt || 0)) needPush = true;
+  if (!remote.settings || remote.settings.v !== 4) needPush = true;
   return { changed, needPush };
 }
 function schedulePush() {
@@ -2741,13 +2754,19 @@ async function initSync() {
 }
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "hidden" && pushTimer) { clearTimeout(pushTimer); push(); }
-  if (document.visibilityState === "visible") { rollDay(); pull(); }
+  if (document.visibilityState === "visible") { rollDay(); render(); pull(); }
 });
 
 // ---------- Колода и очередь ----------
-function inDeck(c) {
+function inDeck(c, now) {
   const d = S.settings.deck;
   if (!S.settings.kinds.includes(c.kind)) return false;
+  if (d === "plan") {
+    const day = DAYS[planDay(now)];
+    const st = S.cards[c.id];
+    if (st && st.s !== "n") return true;
+    return !!day && c.n >= day.from && c.n <= day.to;
+  }
   if (d === "all") return true;
   if (d.startsWith("era:")) return TOPIC[c.n].era === d.slice(4);
   if (d.startsWith("t:")) return c.n === +d.slice(2);
@@ -2758,11 +2777,15 @@ function newLimitLeft() {
 }
 function queue(now) {
   const learn = [], learnSoon = [], review = [], fresh = [];
+  const finalReview = S.settings.deck === "plan" && planDay(now) === DAYS.length;
+  const reviewFrom = Math.max(studyDayStart(now), S.settings.reviewFrom);
   for (const c of CARDS) {
-    if (!inDeck(c)) continue;
+    if (!inDeck(c, now)) continue;
     const st = S.cards[c.id];
     if (!st || st.s === "n") fresh.push(c);
-    else if (st.s === "r") { if (st.due <= now) review.push(c); }
+    else if (st.s === "r") {
+      if (st.due <= now || (finalReview && (st.t || 0) < reviewFrom)) review.push(c);
+    }
     else if (st.due <= now) learn.push(c);
     else if (st.due <= now + 20 * MIN) learnSoon.push(c);
   }
@@ -2818,16 +2841,16 @@ function listHTML(active) {
 }
 function overallStats() {
   const now = Date.now();
-  let learned = 0, started = 0, due = 0, fresh = 0;
+  let learned = 0, started = 0;
   for (const c of CARDS) {
     if (!S.settings.kinds.includes(c.kind)) continue;
     const st = S.cards[c.id];
-    if (!st || st.s === "n") { fresh++; continue; }
+    if (!st || st.s === "n") continue;
     started++;
     if (st.s === "r") learned++;
-    if (st.due <= now) due++;
   }
-  return { today: Math.min(fresh, newLimitLeft()), learned, started, due };
+  const q = queue(now);
+  return { today: q.fresh.length, learned, started, due: q.learn.length + q.review.length };
 }
 function planHTML() {
   const stats = DAYS.map(D => {
@@ -2839,15 +2862,15 @@ function planHTML() {
     }
     return { total, seen };
   });
-  let cur = stats.findIndex(s => s.seen < s.total);
-  if (cur < 0) cur = DAYS.length;
-  const day = (i, head, body) => `<li${i === cur ? ' class="now"' : ""}><div><b>${head}</b>${i === cur ? ' <span class="stamp">сейчас</span>' : ""}<p>${body}</p></div></li>`;
+  const cur = planDay(Date.now());
+  const row = (i, label, content, action) => `<li${i === cur ? ' class="now"' : ""}><div>
+    <b>День ${i + 1} · ${label}</b>${i === cur ? ' <span class="stamp">сейчас</span>' : ""}
+    <p>${content}</p><button class="btn" type="button" data-plan-day="${i}">${action}</button></div></li>`;
   return `<ol class="steps days">
-    ${DAYS.map((D, i) => day(i, `День ${i + 1} · темы ${pad(D.from)}–${pad(D.to)}`,
-      `${D.title}. Теория ${D.to - D.from + 1} тем, затем их карточки и повторы. Вечером — два случайных билета вслух.
-       <span class="meta">Карточек пройдено: ${stats[i].seen} из ${stats[i].total}</span>`)).join("")}
-    ${day(DAYS.length, `День ${DAYS.length + 1} · повторение`,
-      "Новых карточек нет, только повторы. Затем 5–6 случайных билетов вслух на время; по слабым темам перечитайте «Суть» и «План ответа». Вечером выспитесь: память закрепляется во сне.")}
+    ${DAYS.map((d, i) => row(i, `темы ${pad(d.from)}–${pad(d.to)}`,
+      `${d.title}. ${i === 0 ? "Начните" : "Повторите вчерашние карточки, затем начните"} с <a href="#t-${d.from}">темы ${pad(d.from)}</a>. После каждой темы закройте конспект, назовите основные события и пройдите её карточки.
+       <span class="meta">Карточек пройдено: ${stats[i].seen} из ${stats[i].total}</span>`, `Карточки дня ${i + 1}`)).join("")}
+    ${row(DAYS.length, "повторение", "Пройдите изученные карточки за оба дня. Затем вытяните 3 билета по 2 вопроса и ответьте вслух за 3–5 минут на вопрос. Если запнулись, сверьтесь с планом темы и ответьте ещё раз.", "Начать повторение")}
   </ol>`;
 }
 function critTable() {
@@ -2866,15 +2889,15 @@ function renderOverview() {
     <section class="hero">
       <span class="stamp">Устный экзамен · билет из 2 вопросов</span>
       <h1>Подготовка к экзамену по истории России</h1>
-      <p class="lead">26 тем от рубежа XIX–XX веков до 2022 года. В каждой — суть, план ответа на 3–5 минут, теория, документы и место России в мире. Подготовка рассчитана на 6 дней: пять дней по 5–6 тем с карточками, шестой — повторение и пробные билеты.</p>
+      <p class="lead">26 тем от рубежа XIX–XX веков до 2022 года. В каждой — суть, план ответа на 3–5 минут, теория, документы и место России в мире. В первые два дня пройдите по 13 тем и 72 основные карточки. На третий день повторите изученное и потренируйтесь отвечать по билетам.</p>
       <div class="row">
-        <a class="btn primary" href="#cards">Учить карточки</a>
+        <button class="btn primary" type="button" data-plan-day="${planDay(Date.now())}">Карточки по плану</button>
         ${last && TOPIC[last] ? `<a class="btn" href="#t-${last}">Продолжить: тема ${pad(last)}</a>` : `<a class="btn" href="#t-1">Начать с темы 01</a>`}
         <button class="btn" type="button" data-ticket>Случайный билет</button>
         <a class="btn quiet" href="#guide">Как готовиться →</a>
       </div>
     </section>
-    <h2 class="sec">План на 6 дней</h2>
+    <h2 class="sec">План на 3 дня</h2>
     ${planHTML()}
     <div class="stats">
       <div><span class="lbl">Новых на сегодня</span><b>${s.today}</b></div>
@@ -2922,7 +2945,7 @@ function renderTopic(T) {
 function deckOptions() {
   const d = S.settings.deck;
   const opt = (v, label) => `<option value="${v}"${v === d ? " selected" : ""}>${label}</option>`;
-  let html = opt("all", "Все темы");
+  let html = opt("plan", `По плану · день ${planDay(Date.now()) + 1}`) + opt("all", "Все темы");
   html += `<optgroup label="Эпохи">${Object.entries(ERAS).map(([k, v]) => opt(`era:${k}`, `${v[0]} (${v[1]})`)).join("")}</optgroup>`;
   html += `<optgroup label="Темы">${TOPICS.map(T => opt(`t:${T.n}`, `${pad(T.n)}. ${T.short}`)).join("")}</optgroup>`;
   return html;
@@ -2930,7 +2953,7 @@ function deckOptions() {
 function nextDueText(now) {
   let soonest = Infinity;
   for (const c of CARDS) {
-    if (!inDeck(c)) continue;
+    if (!inDeck(c, now)) continue;
     const st = S.cards[c.id];
     if (st && st.s !== "n" && st.due > now) soonest = Math.min(soonest, st.due);
   }
@@ -2944,7 +2967,7 @@ function renderStudy() {
   rollDay();
   const now = Date.now();
   const q = queue(now);
-  if (!current || !inDeck(current)) { current = pickNext(now); revealed = false; }
+  if (!current || !inDeck(current, now)) { current = pickNext(now); revealed = false; }
   const st = current ? S.cards[current.id] : null;
   const T = current ? TOPIC[current.n] : null;
   const K = current ? KINDS[current.kind] : null;
@@ -2971,12 +2994,14 @@ function renderStudy() {
       </div>`;
   } else {
     const more = q.freshAll > 0;
+    const finalReview = S.settings.deck === "plan" && planDay(now) === DAYS.length;
     cardHTML = `
       <div class="fcard"><div class="fc-head"><span class="lbl">Колода пройдена</span><span class="mono">${studyDayKey(now)}</span></div>
         <div class="done">
-          <h2>На сегодня всё</h2>
+          <h2>${finalReview ? "Можно переходить к билетам" : "На сегодня всё"}</h2>
           <p>${nextDueText(now) || "В этой колоде карточек к повтору нет."} ${more ? `Новых карточек в колоде ещё ${q.freshAll}.` : ""}</p>
           <div class="row">
+            ${finalReview ? '<button class="btn primary" type="button" data-ticket>Вытянуть билет</button>' : ""}
             ${more ? `<button class="btn primary" type="button" id="moreNew">Ещё 10 новых сегодня</button>` : ""}
             ${deckTopic ? `<a class="btn" href="#t-${deckTopic}">Теория темы ${pad(deckTopic)}</a>` : `<a class="btn" href="#topics">К темам</a>`}
           </div>
@@ -3006,7 +3031,7 @@ function renderStudy() {
       </div>
       <details class="settings" id="settings">
         <summary>Настройки карточек</summary>
-        <div class="set-row"><label for="npd">Новых карточек в день</label><input id="npd" type="number" min="0" max="300" step="5" value="${S.settings.newPerDay}"><span class="note">Сегодня уже взято новых: ${S.newToday}</span></div>
+        <div class="set-row"><label for="npd">Новых карточек в день</label><input id="npd" type="number" min="0" max="300" step="1" value="${S.settings.newPerDay}"><span class="note">Сегодня уже взято новых: ${S.newToday}</span></div>
         <div class="set-row">
           ${confirmReset
             ? `<span>Весь прогресс карточек будет удалён на всех устройствах.</span><button class="btn danger" type="button" id="resetYes">Да, сбросить</button><button class="btn" type="button" id="resetNo">Отмена</button>`
@@ -3022,6 +3047,11 @@ function grade(g) {
   if (!current || !revealed) return;
   const now = Date.now();
   rollDay();
+  if (!inDeck(current, now)) { current = null; renderStudy(); return; }
+  if (S.settings.planStart === null) {
+    S.settings.planStart = calendarDay(now);
+    S.settingsAt = now;
+  }
   const prev = S.cards[current.id];
   if (!prev || prev.s === "n") S.newToday += 1;
   S.cards[current.id] = schedule(prev, g, now);
@@ -3055,7 +3085,7 @@ function guideHTML() {
     </ol>
 
     <h2>Как работают карточки</h2>
-    <p>Карточки устроены по принципу интервального повторения, как в Anki: программа возвращает карточку, когда вы вот-вот её забудете, и время уходит только на то, что вы ещё не знаете. В обычном Anki интервалы растут до недель и месяцев, но до экзамена 6 дней, поэтому здесь интервал не больше двух дней. Новая карточка возвращается через минуту, через десять минут и на следующий день, так что до экзамена каждая успеет вернуться несколько раз.</p>
+    <p>Оценка ответа определяет, когда карточка вернётся. Трудные карточки повторяются в рамках занятия. В третий день в колоде «По плану» можно пройти все ранее начатые карточки, даже если обычный срок повтора ещё впереди.</p>
     <ol>
       <li>Прочитайте вопрос и <b>ответьте вслух или про себя до того, как откроете ответ</b>. Узнать ответ после показа ≠ вспомнить его.</li>
       <li>Нажмите «Показать ответ» и честно оцените себя:</li>
@@ -3069,23 +3099,23 @@ function guideHTML() {
         <tr><td style="color:var(--easy)">Легко</td><td>Ответ пришёл мгновенно</td><td>Вернётся через 2 дня</td></tr>
       </tbody></table></div>
     <p>Под каждой кнопкой написано, когда карточка появится снова. Если вспомнили наполовину, жмите «Трудно», а не «Хорошо»: завышенная оценка — главная причина, по которой повторение перестаёт работать.</p>
-    <p><b>Типы карточек.</b> По умолчанию включены два типа: «Вопрос» — причины, итоги, сравнения, и «План» — по формулировке билета вспомнить план ответа. Это ${CORE_COUNT} карточек, по 5–6 на тему: столько реально выучить за 5 дней. Типы «Дата», «Личность», «Термин» и «Источник» включайте кнопками над счётчиками, только если останется время. Те же даты, имена и документы есть на странице каждой темы.</p>
-    <p><b>Колода.</b> Можно учить всё сразу (новые карточки идут по порядку тем), одну эпоху или одну тему — например, сразу после чтения её теории. Кнопка «Учить карточки темы» внизу каждой темы открывает именно её.</p>
-    <p><b>Лимит новых.</b> ${NEW_PER_DAY} новых карточек в день — это темы одного дня плана (27–33 карточки) с небольшим запасом, около 40–50 минут вместе с повторениями. Новые идут по порядку тем, так что за пять дней пройдут все ${CORE_COUNT}, а шестой день останется на повторение. Если начали на день позже, поднимите лимит в настройках или нажмите «Ещё 10 новых сегодня».</p>
+    <p><b>Типы карточек.</b> По умолчанию включены два типа: «Вопрос» — причины, итоги, сравнения, и «План» — по формулировке билета вспомнить план ответа. Всего ${CORE_COUNT} основных карточек, по 72 на каждый учебный день. Типы «Дата», «Личность», «Термин» и «Источник» включайте кнопками над счётчиками, только если останется время. Те же даты, имена и документы есть на странице каждой темы.</p>
+    <p><b>Колода «По плану».</b> В первый день она даёт новые карточки тем 01–13, во второй — тем 14–26 и повторы из первого дня. В третий день она показывает только изученные карточки. Для отдельной темы, эпохи или свободной тренировки выберите другую колоду.</p>
+    <p><b>Лимит новых.</b> По умолчанию — ${NEW_PER_DAY} за день. Уже начатые карточки в лимит не входят. Дополнительные типы и дневной лимит можно изменить во вкладке «Карточки».</p>
     <p><b>Счётчики.</b> «Новые» — сколько новых осталось на сегодня, «Учу» — карточки на коротких шагах (минуты), «Повтор» — карточки, у которых подошёл срок повторения.</p>
     <p><b>Прогресс.</b> Если страница открыта на claude.ai, прогресс сохраняется в вашем аккаунте и одинаков на компьютере и телефоне. В остальных случаях он хранится в браузере. Строка под карточкой показывает, где он сейчас.</p>
     <p><b>Клавиши.</b> <kbd>Пробел</kbd> — показать ответ, повторное нажатие — «Хорошо»; <kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd> — оценки.</p>
 
-    <h2>План на 6 дней</h2>
+    <h2>План на 3 дня</h2>
     ${planHTML()}
-    <p><b>Как проходить тему.</b> Прочитайте «Суть» и «План ответа», затем теорию. Закройте страницу и расскажите тему вслух по плану за 2–3 минуты, потом откройте её карточки. На тему уходит 15–20 минут, на весь день — около 2,5–3 часов вместе с карточками и билетами.</p>
+    <p><b>Как проходить тему.</b> Прочитайте «Суть» и «План ответа», затем теорию. Закройте страницу и расскажите тему вслух по плану за 2–3 минуты, потом откройте её карточки. Разбейте 13 тем на три подхода: четыре темы, ещё четыре и последние пять. Между подходами сделайте перерыв.</p>
     <p><b>Случайный билет</b> выдаёт две темы, как на экзамене. Отвечайте вслух на время, 3–5 минут на вопрос, потом сверьтесь со спрятанным планом. В первые дни берите билеты из уже пройденных тем: если выпала непройденная, вытяните другой.</p>
-    <p class="note">Отметка «сейчас» ставится по пройденным карточкам, а не по календарю: начали позже или ушли вперёд — план подстроится.</p>
+    <p class="note">Отсчёт начинается с первой оценки карточки или выбора дня. Новый учебный день начинается в 04:00 по местному времени. Кнопки в плане позволяют выбрать нужный день вручную.</p>
 
     <h2>Типичные ошибки</h2>
     <ul>
       <li>Перечитывать теорию вместо того, чтобы вспоминать. Чтение создаёт ощущение знания, а вспоминание — само знание.</li>
-      <li>Оставлять темы на последний вечер: шестой день нужен для повторения, а не для нового.</li>
+      <li>Оставлять темы на последний вечер: третий день отведён на повторение и устные билеты.</li>
       <li>Отвечать без дат, имён и документов — ответ получается «общими словами».</li>
       <li>Нажимать «Хорошо», когда ответ вспомнился лишь частично.</li>
     </ul>
@@ -3163,6 +3193,10 @@ document.addEventListener("click", e => {
   if (t.id === "ticketClose") { closeTicket(); return; }
   if (t.id === "ticketAgain") { drawTicket(); return; }
   if (t.matches("[data-close]")) { ticket.hidden = true; return; }
+  if (t.matches("[data-plan-day]")) {
+    selectPlanDay(Number(t.dataset.planDay), Date.now());
+    save(); current = null; location.hash = "cards"; return;
+  }
   if (t.matches("[data-study]")) {
     S.settings.deck = `t:${t.dataset.study}`; S.settingsAt = Date.now(); save();
     current = null; location.hash = "cards"; return;
@@ -3181,7 +3215,7 @@ document.addEventListener("click", e => {
   if (t.id === "resetNo") { confirmReset = false; renderStudy(); return; }
   if (t.id === "resetYes") {
     const keep = S.settings;
-    S = blank(); S.settings = keep; S.settingsAt = Date.now(); rollDay();
+    S = blank(); S.settings = { ...keep, planStart: null, reviewFrom: 0 }; S.settingsAt = Date.now(); rollDay();
     confirmReset = false; current = null; save(); renderStudy(); return;
   }
 });
